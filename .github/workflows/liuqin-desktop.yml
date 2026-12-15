@@ -1,0 +1,147 @@
+name: Liuqin dual boot desktop build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: macos-26
+    timeout-minutes: 210
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PROFILE: macos-27.3-26C5035r
+      IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+    steps:
+      - name: Check that the encrypted artifact can be created
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          if [[ ${#PACK_KEY} -lt 16 ]]; then
+            echo 'Set LIUQIN_ARTIFACT_PASSWORD to a new secret of at least 16 characters.'
+            exit 1
+          fi
+          if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
+          fi
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/checkout@v4
+        with:
+          repository: laohuang12581/UniXNU-liuqin-macos
+          ref: '013c0f7564e20bf30178fc190f7c03b643eeeaea'
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: '46e733132a52b16fb92f12802cfbe244814e6f2b'
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - name: Validate the separate target and plan the desktop build
+        run: |
+          set -euo pipefail
+          python3 -B desktop.py setup
+          cd UniXNU
+          python3 ./unixnu defconfig liuqin_macos_defconfig -D ../device --os macos-27
+          python3 ./unixnu status -D ../device --os macos-27
+      - uses: actions/checkout@v4
+        with:
+          repository: document97/uefi-liuqin
+          ref: '54cbe7dea749a61762dedd28a341bb9d6ecc1ba5'
+          path: uefi-liuqin
+          submodules: recursive
+          persist-credentials: false
+      - name: Load only required parts of the Xiaomi firmware
+        run: |
+          set -euo pipefail
+          python3 device/tools/fetch-liuqin-stock.py --package 'https://cdnorg.d.miui.com/OS3.0.7.0.VMYCNXM/liuqin-ota_full-OS3.0.7.0.VMYCNXM-user-15.0-7f569a5149.zip' --partition vendor_boot --partition uefi --out stock
+          python3 -I -B prepare.py inputs
+      - name: Check the macOS toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install dtc llvm lld cmake mtools sevenzip openssl@3 blacktop/tap/ipsw
+          brew --prefix llvm | sed 's|$|/bin|' >> "$GITHUB_PATH"
+          brew --prefix lld | sed 's|$|/bin|' >> "$GITHUB_PATH"
+          df -h .
+      - name: Prepare the macOS volumes for the separate linux_home partition
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir desktop
+          cd UniXNU
+          python3 ./unixnu fetch -D ../device --os macos-27
+          python3 ./unixnu ipsw fetch -D ../device --os macos-27 --ipsw "$IPSW_URL"
+          python3 - <<'PY'
+          import json, os, secrets, subprocess, sys
+          from pathlib import Path
+          secret = secrets.token_hex(16)
+          print("::add-mask::" + secret, flush=True)
+          creds = json.dumps(dict(name="paduser", real_name="Pad User", password=secret))
+          Path("../desktop/local-test-account.json").write_text(creds, encoding="ascii")
+          subprocess.run([sys.executable, "../device/scripts/build-phase3a-linux-home.py",
+                          "--unixnu", ".", "--device", "../device", "--ipsw", os.environ["IPSW_URL"], "--data-gib", "28"],
+                         env=dict(os.environ, UNIXNU_MACOS_ACCOUNT_JSON=creds), check=True)
+          PY
+          cd ..
+          python3 -B desktop.py stage
+          df -h .
+      - name: Encrypt the system volume and initialization data
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd desktop
+          7zz a -t7z -mx=1 -mhe=on "-p$PACK_KEY" -v1800m ../linux-home.7z linux_home-macos27.simg
+          7zz a -t7z -mx=3 -mhe=on "-p$PACK_KEY" ../bootstrap.7z data.dbr policies linux_home-build-summary.json local-test-account.json
+          7zz t "-p$PACK_KEY" ../bootstrap.7z
+          7zz t "-p$PACK_KEY" ../linux-home.7z.001
+          cd ..
+          shasum -a 256 linux-home.7z.* bootstrap.7z > archive-checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-home-encrypted
+          path: |
+            linux-home.7z.*
+            bootstrap.7z
+            archive-checksums.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build the desktop boot image with the same data seed
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          export PATH="$PWD/../uefi-liuqin/Mu_Basecore/BaseTools/Source/C/bin:$PATH"
+          export UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
+          output="out/liuqin/$PROFILE/liuqin_macos"
+          fw="../uefi-liuqin"
+          seed="$PWD/../desktop/data.dbr"
+          python3 ./unixnu build kernel -D ../device --os macos-27 --ipsw "$IPSW_URL" --data-ramdisk "$seed" -j "$(sysctl -n hw.ncpu)"
+          UNIXNU_XNU_ARCH=arm64e python3 scripts/seal-source-crypto-kernel.py "$output/kernel/kernel.macho"
+          python3 ./unixnu build package -D ../device --os macos-27 --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build firmware -D ../device --os macos-27 --uefi "$fw" --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build payload -D ../device --os macos-27 --ipsw "$IPSW_URL" --uefi "$fw" --data-ramdisk "$seed"
+          python3 ./unixnu bootimg -D ../device --os macos-27 --uefi "$fw" --dtb ../stock/liuqin-cape.dtb
+          cd ..
+          python3 -B desktop.py boot
+      - name: Encrypt the desktop boot image
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          7zz a -t7z -mhe=on "-p$PACK_KEY" desktop-boot.7z desktop/desktop-test.img
+          7zz t "-p$PACK_KEY" desktop-boot.7z
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-boot-encrypted
+          path: desktop-boot.7z
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
