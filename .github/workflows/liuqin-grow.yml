@@ -1,0 +1,62 @@
+name: Grow the existing desktop Data volume
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  data:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: '46e733132a52b16fb92f12802cfbe244814e6f2b'
+          persist-credentials: false
+          path: UniXNU
+      - name: Read the encrypted initialization archive from the previous build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, http.client, os, urllib.parse, urllib.request, pathlib
+          host = http.client.HTTPSConnection("api.github.com", timeout=30)
+          host.request("GET", "/repos/minsaiwaka/liuqin-macos-probe/actions/artifacts/16859935090/zip",
+                       headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"], "User-Agent":"liuqin-data"})
+          response=host.getresponse()
+          assert response.status==302, response.status
+          url=response.getheader("Location")
+          parts=urllib.parse.urlsplit(url)
+          assert parts.scheme=="https" and parts.hostname.endswith((".blob.core.windows.net",".actions.githubusercontent.com",".githubusercontent.com"))
+          with urllib.request.urlopen(urllib.request.Request(url,headers={"Range":"bytes=860-10327244","Accept-Encoding":"identity"}),timeout=120) as body:
+              assert body.status==206 and body.getheader("Content-Range")=="bytes 860-10327244/13561384124"
+              payload=body.read(10326386)
+          assert hashlib.sha256(payload).hexdigest()=="0f401f9ff6cfa3b45fb98218f530ad7b0c24baad7088837164fbd45d2ec3e7e5"
+          pathlib.Path("bootstrap.7z").write_bytes(payload)
+          PY
+      - name: Prepare tools
+        run: command -v 7zz || brew install sevenzip
+      - name: Verify original seed and grow APFS on a disposable disk image
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${#PACK_KEY}" -ge 16
+          7zz x "-p$PACK_KEY" bootstrap.7z data.dbr
+          echo "fc7c47236e483188664d181a5783548e67f82fd32fcad788a59e0ea3a2bffde4  data.dbr" | shasum -a 256 -c -
+          python3 UniXNU/scripts/seed-data-grow.py --gib 108 data.dbr data-108.dbr
+          shasum -a 256 data-108.dbr
+          7zz a -t7z -mhe=on "-p$PACK_KEY" data-108.7z data-108.dbr
+          7zz t "-p$PACK_KEY" data-108.7z
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-data-108-encrypted
+          path: data-108.7z
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
