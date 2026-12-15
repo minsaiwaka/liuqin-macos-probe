@@ -33,6 +33,29 @@ def save(path, data):
     path.write_text(data, encoding="ascii", newline="\n")
 
 
+def remove_storage_hooks():
+    # The standalone arm64e link still requires weak imports. This kernel has
+    # neither the storage provider nor its log writer. Omit their callers.
+    folder = DEV / "patches/xnu-12377"
+    series = folder / "series"
+    save(series, replace_once(series.read_text(), "source-storage-runtime.patch\n", ""))
+    for name, start, stop, expected in (
+        ("zzzz-sheng-ipados27-bringup.patch", "diff --git a/bsd/kern/bsd_init.c ",
+         "diff --git a/bsd/kern/kern_exec.c ", ("boot_log_rounds", "boot_log_checkpoint")),
+        ("liuqin-macos27-hooks.patch", "@@ -777,6 +777,13 @@ bsd_init(void)",
+         "@@ -1287,8 +1303,28 @@", ("boot_log_wdt_status", "native_source_storage_start")),
+    ):
+        p = folder / name
+        text = p.read_text(encoding="utf-8")
+        require(text.count(start) == text.count(stop) == 1, f"unexpected patch: {name}")
+        a, b = text.index(start), text.index(stop)
+        require(a < b and all(symbol in text[a:b] for symbol in expected), f"unexpected hooks: {name}")
+        text = text[:a] + text[b:]
+        require("boot_log_" not in text and "native_source_storage_start" not in text, name)
+        p.write_text(text, encoding="utf-8", newline="\n")
+    print("OK: omitted optional storage and UFS logging calls from bsd_init")
+
+
 def configure():
     # Patch only the fresh, disposable checkout of the pinned device project.
     tool = DEV / "scripts/prepare-pac-probe-board.py"
@@ -68,6 +91,7 @@ def configure():
     cfg = (DEV / "configs" / DEFCONFIG).read_text().splitlines()
     for key in ("NATIVE_UFS", "SOURCE_STORAGE", "NATIVE_RAM_BLOCK"):
         require([v for v in cfg if v.startswith(f"CONFIG_XNU_{key}=")] == [f"CONFIG_XNU_{key}=n"], f"{key} not disabled")
+    remove_storage_hooks()
     print("OK: test profile only, no target partition or desktop Data volume")
 
 
