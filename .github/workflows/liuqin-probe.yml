@@ -1,4 +1,4 @@
-name: Liuqin early boot build
+name: Liuqin prelinked boot test
 on:
   workflow_dispatch:
 permissions:
@@ -10,6 +10,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       PROFILE: macos-27.3-26C5035r
+      IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
     steps:
       - name: Check that the encrypted artifact can be created
         env:
@@ -47,9 +48,9 @@ jobs:
           set -euo pipefail
           python3 -I -B prepare.py config
           cd UniXNU
-          python3 ./unixnu defconfig liuqin_pac_probe_defconfig -D ../device
-          python3 ./unixnu status -D ../device
-          config="out/liuqin/$PROFILE/liuqin_pac_probe/.config"
+          python3 ./unixnu defconfig liuqin_prelink_probe_defconfig -D ../device --os macos-27
+          python3 ./unixnu status -D ../device --os macos-27
+          config="out/liuqin/$PROFILE/liuqin_prelink_probe/.config"
           for opt in NATIVE_UFS SOURCE_STORAGE NATIVE_RAM_BLOCK; do
             grep -Fxq "CONFIG_XNU_${opt}=n" "$config"
           done
@@ -79,15 +80,15 @@ jobs:
           cd UniXNU
           export PATH="$PWD/../uefi-liuqin/Mu_Basecore/BaseTools/Source/C/bin:$PATH"
           export UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
-          output="out/liuqin/$PROFILE/liuqin_pac_probe"
+          output="out/liuqin/$PROFILE/liuqin_prelink_probe"
           fw="../uefi-liuqin"
-          python3 ./unixnu fetch -D ../device
-          python3 ./unixnu build kernel -D ../device --skip-prelink -j "$(sysctl -n hw.ncpu)"
+          python3 ./unixnu fetch -D ../device --os macos-27
+          python3 ./unixnu build kernel -D ../device --os macos-27 --ipsw "$IPSW_URL" -j "$(sysctl -n hw.ncpu)"
           UNIXNU_XNU_ARCH=arm64e python3 scripts/seal-source-crypto-kernel.py "$output/kernel/kernel.macho"
-          python3 ./unixnu build package -D ../device --edk2 "$fw/Mu_Basecore"
-          python3 ./unixnu build firmware -D ../device --uefi "$fw" --edk2 "$fw/Mu_Basecore"
-          python3 ./unixnu build payload -D ../device --uefi "$fw"
-          python3 ./unixnu bootimg -D ../device --uefi "$fw" --dtb ../stock/liuqin-cape.dtb
+          python3 ./unixnu build package -D ../device --os macos-27 --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build firmware -D ../device --os macos-27 --uefi "$fw" --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build payload -D ../device --os macos-27 --uefi "$fw"
+          python3 ./unixnu bootimg -D ../device --os macos-27 --uefi "$fw" --dtb ../stock/liuqin-cape.dtb
           cd ..
           python3 -I -B prepare.py check-image
       - name: Encrypt the test image and checksum

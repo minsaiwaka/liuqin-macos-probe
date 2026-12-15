@@ -11,7 +11,7 @@ BASE = Path.cwd()
 DEV = BASE / "device"
 UEFI = BASE / "uefi-liuqin"
 PROFILE = "macos-27.3-26C5035r"
-DEFCONFIG = "liuqin_pac_probe_defconfig"
+DEFCONFIG = "liuqin_prelink_probe_defconfig"
 HASH = {
     "uefi.img": "4d9cded821eeea4df6db579bdb44a92cff88c2a0a04d3d40f1bbb2e79148493b",
     "vendor_boot.img": "752b75972f50a71b58ea0da2f227525f4eb16982fba1ea60449c5f63a8bc1b40",
@@ -58,17 +58,11 @@ def remove_storage_hooks():
 
 def configure():
     # Patch only the fresh, disposable checkout of the pinned device project.
-    tool = DEV / "scripts/prepare-pac-probe-board.py"
-    src = tool.read_text(encoding="ascii")
-    src = replace_once(src, r"^panic_screen\s*=\s*true\b", r"^panic_screen\s*=\s*(?:true|false)\b")
-    hook = "        shutil.copytree(DEVICE / 'soc', dev / 'soc')"
-    src = replace_once(src, hook, hook + "\n        shutil.copytree(DEVICE / 'drivers' / 'ShengUfs', dev / 'drivers' / 'ShengUfs')")
-    save(tool, src)
+    tool = DEV / "scripts/prepare-prelink-probe-board.py"
     board = DEV / "board.toml"
     txt = board.read_text(encoding="ascii")
     require(tomllib.loads(txt)["board"]["name"] == "liuqin", "wrong device")
     require(txt.count("liuqin_macos_defconfig") == 2, "unrecognized defconfig mapping")
-    txt = txt.replace("liuqin_macos_defconfig", DEFCONFIG)
     txt, n = re.subn(r"(?ms)^\[userdata\]\s*.*?(?=^\[kernel\])", "", txt)
     require(n == 1, "unexpected partition layout")
     # Remove desktop-only metadata, including the persisted Data handoff.
@@ -87,7 +81,11 @@ def configure():
     require(not set(result).intersection({"userdata", "root"}), "disk layout present")
     require(not set(payload).intersection({"install", "root_policies"}), "install metadata present")
     require(not any(re.search(r"ufs|persist|storage|apfs", a) for a in payload["kernel_args"]), "storage arguments present")
-    require(set(result["components"]["include"]) == {"ArmCpu","ArmDTPlatform","DarwinBoot","XnuPrelink"}, "unexpected component")
+    require(set(result["components"]["include"]) == {"ArmCpu","ArmDTPlatform","DarwinBoot","XnuPrelink","AppleKeyStoreState"}, "unexpected component")
+    require("liuqin-hw-probe=1" in payload["kernel_args"] and "vc-text=1" in payload["kernel_args"], "missing probe")
+    require(not any(a.startswith(("data-", "log=", "native-ufs", "diag-export")) for a in payload["kernel_args"]), "unsafe flags")
+    spec = tomllib.loads((BASE/"UniXNU/profiles/os"/PROFILE/"profile.toml").read_text(encoding="utf-8"))
+    require({"com.apple.security.AppleImage4", "com.apple.driver.AppleMobileFileIntegrity"} <= set(spec["kernel"]["prelink"]["roots"]), "missing prelink dependencies")
     cfg = (DEV / "configs" / DEFCONFIG).read_text().splitlines()
     for key in ("NATIVE_UFS", "SOURCE_STORAGE", "NATIVE_RAM_BLOCK"):
         require([v for v in cfg if v.startswith(f"CONFIG_XNU_{key}=")] == [f"CONFIG_XNU_{key}=n"], f"{key} not disabled")
@@ -150,7 +148,7 @@ def inputs():
 
 
 def check_image():
-    image = BASE / "UniXNU/out/liuqin" / PROFILE / "liuqin_pac_probe/boot/boot.img"
+    image = BASE / "UniXNU/out/liuqin" / PROFILE / "liuqin_prelink_probe/boot/boot.img"
     data = image.read_bytes()
     require(data[:8]==b"ANDROID!" and struct.unpack_from("<I",data,40)[0]==4,"wrong Android header")
     kernel, disk = struct.unpack_from("<II",data,8)
