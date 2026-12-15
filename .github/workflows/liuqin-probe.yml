@@ -1,0 +1,106 @@
+name: Liuqin early boot build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PROFILE: macos-27.3-26C5035r
+    steps:
+      - name: Check that the encrypted artifact can be created
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          if [[ ${#PACK_KEY} -lt 16 ]]; then
+            echo 'Set LIUQIN_ARTIFACT_PASSWORD to a new secret of at least 16 characters.'
+            exit 1
+          fi
+          if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
+          fi
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/checkout@v4
+        with:
+          repository: laohuang12581/UniXNU-liuqin-macos
+          ref: '013c0f7564e20bf30178fc190f7c03b643eeeaea'
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: '46e733132a52b16fb92f12802cfbe244814e6f2b'
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare the early kernel configuration
+        run: |
+          set -euo pipefail
+          python3 -I -B prepare.py config
+          cd UniXNU
+          python3 ./unixnu defconfig liuqin_pac_probe_defconfig -D ../device
+          python3 ./unixnu status -D ../device
+          config="out/liuqin/$PROFILE/liuqin_pac_probe/.config"
+          for opt in NATIVE_UFS SOURCE_STORAGE NATIVE_RAM_BLOCK; do
+            grep -Fxq "CONFIG_XNU_${opt}=n" "$config"
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: document97/uefi-liuqin
+          ref: '54cbe7dea749a61762dedd28a341bb9d6ecc1ba5'
+          path: uefi-liuqin
+          submodules: recursive
+          persist-credentials: false
+      - name: Load only required parts of the Xiaomi firmware
+        run: |
+          set -euo pipefail
+          python3 device/tools/fetch-liuqin-stock.py --package 'https://cdnorg.d.miui.com/OS3.0.7.0.VMYCNXM/liuqin-ota_full-OS3.0.7.0.VMYCNXM-user-15.0-7f569a5149.zip' --partition vendor_boot --partition uefi --out stock
+          python3 -I -B prepare.py inputs
+      - name: Check the macOS toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install dtc llvm lld cmake mtools sevenzip openssl@3 blacktop/tap/ipsw
+          brew --prefix llvm | sed 's|$|/bin|' >> "$GITHUB_PATH"
+          brew --prefix lld | sed 's|$|/bin|' >> "$GITHUB_PATH"
+          df -h .
+      - name: Build the kernel probe without a desktop or a data image
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          export PATH="$PWD/../uefi-liuqin/Mu_Basecore/BaseTools/Source/C/bin:$PATH"
+          export UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
+          output="out/liuqin/$PROFILE/liuqin_pac_probe"
+          fw="../uefi-liuqin"
+          python3 ./unixnu fetch -D ../device
+          python3 ./unixnu build kernel -D ../device --skip-prelink -j "$(sysctl -n hw.ncpu)"
+          UNIXNU_XNU_ARCH=arm64e python3 scripts/seal-source-crypto-kernel.py "$output/kernel/kernel.macho"
+          python3 ./unixnu build package -D ../device --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build firmware -D ../device --uefi "$fw" --edk2 "$fw/Mu_Basecore"
+          python3 ./unixnu build payload -D ../device --uefi "$fw"
+          python3 ./unixnu bootimg -D ../device --uefi "$fw" --dtb ../stock/liuqin-cape.dtb
+          cd ..
+          python3 -I -B prepare.py check-image
+      - name: Encrypt the test image and checksum
+        env:
+          PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd result
+          7zz a -t7z -mhe=on "-p$PACK_KEY" ../probe.7z liuqin-probe.img SHA256SUMS
+          7zz t "-p$PACK_KEY" ../probe.7z
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-probe
+          path: probe.7z
+          if-no-files-found: error
+          retention-days: 2
