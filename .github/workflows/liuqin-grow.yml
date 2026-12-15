@@ -39,7 +39,11 @@ jobs:
           pathlib.Path("bootstrap.7z").write_bytes(payload)
           PY
       - name: Prepare tools
-        run: command -v 7zz || brew install sevenzip
+        run: |
+          set -euo pipefail
+          git -C UniXNU submodule update --init --depth 1 drivers/DarwinBoot
+          test -f UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py
+          command -v 7zz || brew install sevenzip
       - name: Verify original seed and grow APFS on a disposable disk image
         env:
           PACK_KEY: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
